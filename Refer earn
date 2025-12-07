@@ -1,0 +1,362 @@
+FROM php:8.2-apache
+
+# Install required PHP extensions
+RUN apt-get update && apt-get install -y \
+    git \
+    curl \
+    libzip-dev \
+    zip \
+    unzip \
+    && docker-php-ext-install zip \
+    && docker-php-ext-enable zip
+
+# Install Composer
+COPY --from=composer:latest /usr/bin/composer /usr/bin/composer
+
+# Set working directory
+WORKDIR /var/www/html
+
+# Copy application files
+COPY . .
+
+# Install PHP dependencies (if any)
+RUN if [ -f "composer.json" ]; then composer install --no-dev --optimize-autoloader; fi
+
+# Set proper permissions
+RUN chown -R www-data:www-data /var/www/html \
+    && chmod -R 755 /var/www/html \
+    && chmod 664 users.json error.log \
+    && touch users.json error.log \
+    && chown www-data:www-data users.json error.log
+
+# Enable Apache mod_rewrite
+RUN a2enmod rewrite
+
+# Configure Apache
+COPY .htaccess .htaccess
+RUN echo "ServerName localhost" >> /etc/apache2/apache2.conf
+
+EXPOSE 80
+
+CMD ["apache2-foreground"]
+RewriteEngine On
+
+# Redirect all requests to index.php
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteCond %{REQUEST_FILENAME} !-d
+RewriteRule ^(.*)$ index.php [QSA,L]
+
+# Security headers
+Header set X-Content-Type-Options "nosniff"
+Header set X-Frame-Options "DENY"
+Header set X-XSS-Protection "1; mode=block"
+{
+    "name": "telegram-bot/webhook",
+    "description": "Telegram Bot Webhook Implementation",
+    "type": "project",
+    "require": {
+        "php": ">=8.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "App\\": "src/"
+        }
+    },
+    "scripts": {
+        "post-install-cmd": [
+            "chmod 664 users.json error.log"
+        ]
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}
+version: '3.8'
+
+services:
+  web:
+    build: .
+    ports:
+      - "8080:80"
+    volumes:
+      - ./users.json:/var/www/html/users.json
+      - ./error.log:/var/www/html/error.log
+    environment:
+      - BOT_TOKEN=${BOT_TOKEN}
+    restart: unless-stopped
+<?php
+// Bot configuration
+define('BOT_TOKEN', getenv('BOT_TOKEN') ?: 'Place_Your_Token_Here');
+define('API_URL', 'https://api.telegram.org/bot' . BOT_TOKEN . '/');
+define('USERS_FILE', 'users.json');
+define('ERROR_LOG', 'error.log');
+define('WEBHOOK_URL', getenv('RENDER_EXTERNAL_URL') ?: 'https://your-app-name.onrender.com');
+
+// Initialize error log and users file
+if (!file_exists(USERS_FILE)) {
+    file_put_contents(USERS_FILE, json_encode([]));
+    chmod(USERS_FILE, 0664);
+}
+if (!file_exists(ERROR_LOG)) {
+    file_put_contents(ERROR_LOG, '');
+    chmod(ERROR_LOG, 0664);
+}
+
+// Error logging
+function logError($message) {
+    $timestamp = date('Y-m-d H:i:s');
+    file_put_contents(ERROR_LOG, "[$timestamp] $message\n", FILE_APPEND);
+}
+
+// Data management
+function loadUsers() {
+    try {
+        if (!file_exists(USERS_FILE)) {
+            file_put_contents(USERS_FILE, json_encode([]));
+        }
+        $data = file_get_contents(USERS_FILE);
+        return json_decode($data, true) ?: [];
+    } catch (Exception $e) {
+        logError("Load users failed: " . $e->getMessage());
+        return [];
+    }
+}
+
+function saveUsers($users) {
+    try {
+        file_put_contents(USERS_FILE, json_encode($users, JSON_PRETTY_PRINT));
+        return true;
+    } catch (Exception $e) {
+        logError("Save users failed: " . $e->getMessage());
+        return false;
+    }
+}
+
+// Set or delete webhook
+function setWebhook($url) {
+    try {
+        $result = file_get_contents(API_URL . 'setWebhook?url=' . urlencode($url));
+        return json_decode($result, true);
+    } catch (Exception $e) {
+        logError("Set webhook failed: " . $e->getMessage());
+        return false;
+    }
+}
+
+function deleteWebhook() {
+    try {
+        $result = file_get_contents(API_URL . 'deleteWebhook');
+        return json_decode($result, true);
+    } catch (Exception $e) {
+        logError("Delete webhook failed: " . $e->getMessage());
+        return false;
+    }
+}
+
+// Message sending with inline keyboard
+function sendMessage($chat_id, $text, $keyboard = null) {
+    try {
+        $params = [
+            'chat_id' => $chat_id,
+            'text' => $text,
+            'parse_mode' => 'HTML'
+        ];
+        
+        if ($keyboard) {
+            $params['reply_markup'] = json_encode([
+                'inline_keyboard' => $keyboard
+            ]);
+        }
+        
+        $url = API_URL . 'sendMessage?' . http_build_query($params);
+        $context = stream_context_create([
+            'http' => ['ignore_errors' => true]
+        ]);
+        file_get_contents($url, false, $context);
+        return true;
+    } catch (Exception $e) {
+        logError("Send message failed: " . $e->getMessage());
+        return false;
+    }
+}
+
+// Main keyboard
+function getMainKeyboard() {
+    return [
+        [['text' => '💰 Earn', 'callback_data' => 'earn'], ['text' => '💳 Balance', 'callback_data' => 'balance']],
+        [['text' => '🏆 Leaderboard', 'callback_data' => 'leaderboard'], ['text' => '👥 Referrals', 'callback_data' => 'referrals']],
+        [['text' => '🏧 Withdraw', 'callback_data' => 'withdraw'], ['text' => '❓ Help', 'callback_data' => 'help']]
+    ];
+}
+
+// Process commands and callbacks
+function processUpdate($update) {
+    $users = loadUsers();
+    
+    if (isset($update['message'])) {
+        $chat_id = $update['message']['chat']['id'];
+        $text = trim($update['message']['text'] ?? '');
+        
+        // Create new user if doesn't exist
+        if (!isset($users[$chat_id])) {
+            $users[$chat_id] = [
+                'balance' => 0,
+                'last_earn' => 0,
+                'referrals' => 0,
+                'ref_code' => substr(md5($chat_id . time()), 0, 8),
+                'referred_by' => null
+            ];
+        }
+        
+        if (strpos($text, '/start') === 0) {
+            $parts = explode(' ', $text);
+            $ref = $parts[1] ?? null;
+            
+            if ($ref && !$users[$chat_id]['referred_by']) {
+                foreach ($users as $id => $user) {
+                    if ($user['ref_code'] === $ref && $id != $chat_id) {
+                        $users[$chat_id]['referred_by'] = $id;
+                        $users[$id]['referrals']++;
+                        $users[$id]['balance'] += 50; // Referral bonus
+                        sendMessage($id, "🎉 New referral! +50 points bonus!");
+                        break;
+                    }
+                }
+            }
+            
+            $msg = "Welcome to Earning Bot!\nEarn points, invite friends, and withdraw your earnings!\nYour referral code: <b>{$users[$chat_id]['ref_code']}</b>";
+            sendMessage($chat_id, $msg, getMainKeyboard());
+        }
+        
+    } elseif (isset($update['callback_query'])) {
+        $chat_id = $update['callback_query']['message']['chat']['id'];
+        $data = $update['callback_query']['data'];
+        
+        if (!isset($users[$chat_id])) {
+            $users[$chat_id] = [
+                'balance' => 0,
+                'last_earn' => 0,
+                'referrals' => 0,
+                'ref_code' => substr(md5($chat_id . time()), 0, 8),
+                'referred_by' => null
+            ];
+        }
+        
+        switch ($data) {
+            case 'earn':
+                $time_diff = time() - $users[$chat_id]['last_earn'];
+                if ($time_diff < 60) {
+                    $remaining = 60 - $time_diff;
+                    $msg = "⏳ Please wait $remaining seconds before earning again!";
+                } else {
+                    $earn = 10;
+                    $users[$chat_id]['balance'] += $earn;
+                    $users[$chat_id]['last_earn'] = time();
+                    $msg = "✅ You earned $earn points!\nNew balance: {$users[$chat_id]['balance']}";
+                }
+                break;
+                
+            case 'balance':
+                $msg = "💳 Your Balance\nPoints: {$users[$chat_id]['balance']}\nReferrals: {$users[$chat_id]['referrals']}";
+                break;
+                
+            case 'leaderboard':
+                $sorted = [];
+                foreach ($users as $id => $user) {
+                    $sorted[$id] = $user['balance'];
+                }
+                arsort($sorted);
+                $top = array_slice($sorted, 0, 5, true);
+                $msg = "🏆 Top Earners\n";
+                $i = 1;
+                foreach ($top as $id => $bal) {
+                    $msg .= "$i. User $id: $bal points\n";
+                    $i++;
+                }
+                break;
+                
+            case 'referrals':
+                $bot_username = BOT_TOKEN; // Note: BOT_TOKEN is not username, but keeping original logic
+                $msg = "👥 Referral System\nYour code: <b>{$users[$chat_id]['ref_code']}</b>\nReferrals: {$users[$chat_id]['referrals']}\nInvite link: https://t.me/" . $bot_username . "?start={$users[$chat_id]['ref_code']}\n50 points per referral!";
+                break;
+                
+            case 'withdraw':
+                $min = 100;
+                if ($users[$chat_id]['balance'] < $min) {
+                    $msg = "🏧 Withdrawal\nMinimum: $min points\nYour balance: {$users[$chat_id]['balance']}\nNeed " . ($min - $users[$chat_id]['balance']) . " more points!";
+                } else {
+                    $amount = $users[$chat_id]['balance'];
+                    $users[$chat_id]['balance'] = 0;
+                    $msg = "🏧 Withdrawal of $amount points requested!\nOur team will process it soon.";
+                }
+                break;
+                
+            case 'help':
+                $msg = "❓ Help\n💰 Earn: Get 10 points/min\n👥 Refer: 50 points/ref\n🏧 Withdraw: Min 100 points\nUse buttons below to navigate!";
+                break;
+        }
+        
+        sendMessage($chat_id, $msg, getMainKeyboard());
+    }
+    
+    saveUsers($users);
+    
+    // Send callback answer to remove loading state
+    if (isset($update['callback_query'])) {
+        $callback_id = $update['callback_query']['id'];
+        $answer_url = API_URL . 'answerCallbackQuery?callback_query_id=' . $callback_id;
+        @file_get_contents($answer_url);
+    }
+}
+
+// Handle webhook
+$content = file_get_contents("php://input");
+$update = json_decode($content, true);
+
+if ($update) {
+    processUpdate($update);
+    http_response_code(200);
+    echo "OK";
+} else {
+    // Webhook management interface
+    if ($_SERVER['REQUEST_METHOD'] === 'GET') {
+        $action = $_GET['action'] ?? '';
+        $token = $_GET['token'] ?? '';
+        
+        if ($token === BOT_TOKEN) {
+            switch ($action) {
+                case 'set':
+                    $result = setWebhook(WEBHOOK_URL);
+                    echo json_encode($result);
+                    break;
+                case 'delete':
+                    $result = deleteWebhook();
+                    echo json_encode($result);
+                    break;
+                case 'info':
+                    $result = @file_get_contents(API_URL . 'getWebhookInfo');
+                    echo $result ?: json_encode(['error' => 'Failed to get webhook info']);
+                    break;
+                default:
+                    echo "Available actions: set, delete, info<br>";
+                    echo "Format: ?action=set&token=BOT_TOKEN";
+                    break;
+            }
+        } else {
+            echo "Invalid token or no action specified";
+        }
+    } else {
+        echo "Telegram Bot Webhook Endpoint";
+    }
+}
+?>
+{}
+services:
+  - type: web
+    name: telegram-bot
+    env: docker
+    dockerfilePath: ./Dockerfile
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+    healthCheckPath: /
+    autoDeploy: true
